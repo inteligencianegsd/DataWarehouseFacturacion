@@ -1,3 +1,4 @@
+SET statement_timeout = 0;
    SELECT
          t.id_tramite,
          u.username AS cedula,
