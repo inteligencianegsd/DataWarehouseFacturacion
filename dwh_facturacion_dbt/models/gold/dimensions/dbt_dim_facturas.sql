@@ -22,6 +22,7 @@ WITH stg_facturas AS (
         comentario_3,
         id_sucursal,
         codigo_descuento,
+        fecha_emision,
         is_nc
     FROM {{ ref('dbt_fenix_facturas')}} ff_0
     WHERE NOT EXISTS (
@@ -99,12 +100,20 @@ enriched_facturas AS (
         CASE
             WHEN fo_0.tipo_venta IS NOT NULL THEN fo_0.tipo_venta
             WHEN dc_0.concepto_2 IS NOT NULL THEN dc_0.concepto_2
-        ELSE NULL END AS tipo_venta
+        ELSE NULL END AS tipo_venta,
+        -- Facturas del seed reasignacion_periodo_fiscal (las mismas que fact_facturacion
+        -- desplaza -1 mes): se etiquetan con el ano fiscal al que se reasignan
+        CASE
+            WHEN rpf_0.numero_factura IS NOT NULL
+            THEN 'PROVISION ' || EXTRACT(YEAR FROM (t_0.fecha_emision - INTERVAL '1 month'))::integer
+            ELSE 'NO'
+        END AS provision
     FROM stg_facturas t_0
     LEFT JOIN notas_credito nc_0 ON t_0.codigo_documento = nc_0.codigo_documento
     LEFT JOIN fenix_dedup fo_0 ON t_0.codigo_documento = fo_0.codigo_documento
     LEFT JOIN {{ref('dbt_dim_codigos')}} dc_0 ON t_0.comentario_3 = dc_0.codigo
     LEFT JOIN codigo_descuento_original cdo_0 ON t_0.codigo_documento = cdo_0.codigo_documento
+    LEFT JOIN {{ ref('reasignacion_periodo_fiscal') }} rpf_0 ON t_0.numero_factura = rpf_0.numero_factura
 )
 
 SELECT
@@ -117,5 +126,6 @@ SELECT
     comentario_3,
     codigo_descuento,
     estado_factura,
-    tipo_venta
+    tipo_venta,
+    provision
 FROM enriched_facturas

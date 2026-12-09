@@ -233,6 +233,20 @@ models:
           - Respaldo desde `dbt_dim_codigos.concepto_2` cuando Camunda no tiene información.
           - `NULL` cuando ninguna fuente provee el dato.
 
+      - name: provision
+        description: |
+          Indica si la factura es una provisión de cierre de periodo fiscal.
+
+          - `'PROVISION <año>'` (ej. `'PROVISION 2025'`): el `numero_factura` está en el seed
+            `reasignacion_periodo_fiscal` (las mismas facturas a las que `fact_facturacion`
+            resta 1 mes en `fecha_emision`). El año es el de `fecha_emision - 1 mes`, es
+            decir el periodo fiscal al que se reasigna la factura.
+          - `'NO'`: factura normal.
+        tests:
+          - not_null:
+              config:
+                severity: warn
+
 
   - name: dbt_dim_clientes
     description: |
