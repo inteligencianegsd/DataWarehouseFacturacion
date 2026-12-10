@@ -29,12 +29,12 @@ exclusiones_codasi AS (
     FROM {{ref('contable_exclusiones_codasi')}}
 ),
 
--- 1. PROVISIONES: asiento de cierre del ano, se invierte el signo
-provisiones AS (
+-- 1. PROVISIONES: asiento de cierre del ano (enero), se invierte el signo
+provisiones_asiento AS (
     SELECT
+        EXTRACT(YEAR FROM r.fecha)::integer AS anio,
         r.fecha,
-        -SUM(r.importe) AS valor,
-        'PROVISIONES' AS cuenta
+        -SUM(r.importe) AS valor
     FROM rencon_enccon r
     WHERE LEFT(r.codigo_cuenta, 1) = '4'
       AND EXISTS (
@@ -46,13 +46,80 @@ provisiones AS (
     GROUP BY r.fecha
 ),
 
--- Reversion de la provision del mes anterior: signo invertido y fecha -1 mes
-provisiones_reversion AS (
+-- Facturas de enero provisionadas al ano anterior (seed reasignacion_periodo_fiscal, las
+-- mismas que fact_facturacion desplaza -1 mes). Un asiento de enero del ano N corresponde
+-- a las facturas emitidas en Fenix en el ano N.
+provisiones_facturas AS (
     SELECT
-        (fecha - INTERVAL '1 month')::date AS fecha,
-        -valor AS valor,
-        'PROVISIONES' AS cuenta
-    FROM provisiones
+        EXTRACT(YEAR FROM ff.fecha_emision_fenix)::integer AS anio,
+        ff.id_factura,
+        ff.fecha_emision_fenix,
+        ff.fecha_emision,
+        SUM(ff.subtotal_articulo) AS subtotal
+    FROM {{ref('dbt_fact_facturacion')}} ff
+    JOIN {{ref('dbt_dim_facturas')}} df ON ff.id_factura = df.id_factura
+    WHERE df.provision <> 'NO'
+    GROUP BY 1, 2, 3, 4
+),
+
+-- El asiento se reparte entre sus facturas en proporcion al subtotal, para que la
+-- provision salga en la fecha real de cada factura (enero) y entre en su fecha desplazada
+-- (diciembre). Asi INGRESOS - PROVISIONES cuadra con Fenix tambien en cortes a mitad de
+-- mes, no solo a cierre. Redondeo a centavos con el residuo en la factura de mayor monto,
+-- para que la suma del ano sea exactamente la del asiento contable.
+provisiones_reparto AS (
+    SELECT
+        pf.anio,
+        pf.fecha_emision_fenix,
+        pf.fecha_emision,
+        pa.valor AS valor_asiento,
+        ROUND(pa.valor * pf.subtotal / SUM(pf.subtotal) OVER (PARTITION BY pf.anio), 2) AS valor_redondeado,
+        ROW_NUMBER() OVER (PARTITION BY pf.anio ORDER BY ABS(pf.subtotal) DESC, pf.id_factura) AS rn
+    FROM provisiones_facturas pf
+    JOIN (SELECT anio, SUM(valor) AS valor FROM provisiones_asiento GROUP BY anio) pa
+        ON pa.anio = pf.anio
+    WHERE pf.anio IN (
+        SELECT anio FROM provisiones_facturas GROUP BY anio HAVING SUM(subtotal) <> 0
+    )
+),
+
+provisiones_por_factura AS (
+    SELECT
+        anio,
+        fecha_emision_fenix,
+        fecha_emision,
+        valor_redondeado
+            + CASE WHEN rn = 1 THEN valor_asiento - SUM(valor_redondeado) OVER (PARTITION BY anio) ELSE 0 END
+            AS valor
+    FROM provisiones_reparto
+),
+
+-- Salida de la provision en enero: por factura cuando el ano tiene facturas en el seed;
+-- si no, el asiento completo en su fecha (comportamiento original)
+provisiones AS (
+    SELECT fecha_emision_fenix AS fecha, SUM(valor) AS valor, 'PROVISIONES' AS cuenta
+    FROM provisiones_por_factura
+    GROUP BY fecha_emision_fenix
+
+    UNION ALL
+
+    SELECT pa.fecha, pa.valor, 'PROVISIONES' AS cuenta
+    FROM provisiones_asiento pa
+    WHERE NOT EXISTS (SELECT 1 FROM provisiones_por_factura pf WHERE pf.anio = pa.anio)
+),
+
+-- Reversion en el mes anterior, signo invertido: en la fecha desplazada de cada factura
+-- o, sin facturas en el seed, en la fecha del asiento -1 mes
+provisiones_reversion AS (
+    SELECT fecha_emision AS fecha, -SUM(valor) AS valor, 'PROVISIONES' AS cuenta
+    FROM provisiones_por_factura
+    GROUP BY fecha_emision
+
+    UNION ALL
+
+    SELECT (pa.fecha - INTERVAL '1 month')::date AS fecha, -pa.valor AS valor, 'PROVISIONES' AS cuenta
+    FROM provisiones_asiento pa
+    WHERE NOT EXISTS (SELECT 1 FROM provisiones_por_factura pf WHERE pf.anio = pa.anio)
 ),
 
 -- 2. REGULACIONES: asiento(s) de regulacion del ano, se invierte el signo
